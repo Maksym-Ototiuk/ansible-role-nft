@@ -260,7 +260,7 @@
           - "'__NB_NFT_MARK__' not in test_revalidating.stdout"
         quiet: true
       vars:
-        test_mark: "{{ '0x%08x' % (nft_sha256[:8] | int(base=16)) }}"
+        test_mark: "{{ '0x' ~ nft_sha256[:8] }}"
 
     - name: Go back to the converged rules
       ansible.builtin.include_tasks: tasks/run_role.yml
