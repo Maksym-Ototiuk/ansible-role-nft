@@ -1,0 +1,74 @@
+---
+# Load nft_table into the kernel as an inactive (dormant) table: its
+# chains are not attached to any hook, so traffic is not affected.
+#
+# If two or more other managed tables exist, the inactive ones are
+# deleted first (nft_cleanup_tables), so the host keeps the active table
+# and the new one. An inactive copy of nft_table that was changed outside
+# Ansible is reloaded.
+
+- name: Report that the table is installed
+  ansible.builtin.debug:
+    msg: "{{ nft_table }} is already installed ({{ 'active' if nft_desired_state == 'active' else 'inactive' }})."
+  when: not (nft_install_needed | bool)
+
+- name: Install {{ nft_table }}
+  when: nft_install_needed | bool
+  block:
+    # Runs in check mode as well: nft -c only checks.
+    - name: Check the table definition with nft
+      ansible.builtin.command:
+        argv: [nft, -c, -f, /dev/stdin]
+        stdin: "{{ nft_table_definition }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Create the configuration directory
+      ansible.builtin.file:
+        path: "{{ nft_config_dir }}/tables"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Write the table definition
+      ansible.builtin.copy:
+        dest: "{{ nft_config_dir }}/tables/{{ nft_table }}.nft"
+        content: "{{ nft_table_definition }}"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Delete inactive tables
+      ansible.builtin.command:
+        argv: [nft, delete, table, inet, "{{ item }}"]
+      loop: "{{ nft_cleanup_tables }}"
+      changed_when: true
+
+    - name: Remove the files of deleted tables
+      ansible.builtin.file:
+        path: "{{ nft_config_dir }}/tables/{{ item.0 }}.{{ item.1 }}"
+        state: absent
+      loop: "{{ nft_cleanup_tables | product(['nft', 'list']) | list }}"
+
+    - name: Delete the outdated inactive table {{ nft_table }}
+      ansible.builtin.command:
+        argv: [nft, delete, table, inet, "{{ nft_table }}"]
+      when: nft_desired_state == 'dormant'
+      changed_when: true
+
+    - name: Load the table inactive {{ nft_table }}
+      ansible.builtin.command:
+        argv: [nft, -f, "{{ nft_config_dir }}/tables/{{ nft_table }}.nft"]
+      changed_when: true
+
+    - name: Save the drift-detection copy of {{ nft_table }}
+      ansible.builtin.shell:
+        cmd: >-
+          set -o pipefail; umask 077;
+          nft -s list table inet {{ nft_table | quote }}
+          | grep -vE '^[[:space:]]*flags dormant$'
+          > {{ (nft_config_dir ~ '/tables/' ~ nft_table ~ '.list') | quote }}
+        executable: /bin/bash
+      changed_when: false
+      when: nft_check_mode_probe is not skipped

@@ -1,0 +1,54 @@
+---
+# Report the hash, the managed tables and what the role does next.
+# With nft_report_final set, report the state after the changes.
+
+- name: "{{ 'Report the final state' if nft_report_final | default(false) else 'Report the hash and the state' }}"
+  ansible.builtin.debug:
+    msg: >-
+      {{
+        ([
+          'Declared rules: hash ' ~ nft_hash ~ ', table ' ~ nft_table
+            ~ ' (sha256 ' ~ nft_sha256 ~ ')',
+        ] if nft_table | length > 0 else ['No definition; only existing tables are used.'])
+        + [
+          'Managed tables on the host: '
+            ~ ((nft_tables | dict2items | map('join', ' (') | map('regex_replace', '$', ')') | join(', '))
+               or 'none'),
+        ]
+        + ([
+          'Table ' ~ nft_table ~ ': '
+            ~ {'absent': 'not installed', 'dormant': 'installed, inactive', 'active': 'active'}[nft_desired_state]
+            ~ ('; it differs from the copy saved at install (changed outside Ansible?)' if nft_desired_drift | bool else ''),
+        ] if nft_table | length > 0 else [])
+        + ([
+          'Plan for apply: '
+            ~ ('nothing to do' if not (nft_install_needed | bool) and nft_active_tables == [nft_table]
+               else (
+                 (('delete ' ~ (nft_cleanup_tables | join(', ')) ~ ', ') if nft_install_needed | bool and nft_cleanup_tables else '')
+                 ~ (('install ' ~ nft_table ~ ', ') if nft_install_needed | bool else '')
+                 ~ 'switch from ' ~ ((nft_active_tables | reject('equalto', nft_table) | join(', ')) or 'no active table')
+                 ~ ' to ' ~ nft_table
+               )),
+        ] if nft_table | length > 0 and nft_action == 'hash' else [])
+      }}
+
+- name: Show the table definition
+  ansible.builtin.debug:
+    msg: "{{ nft_table_definition.split('\n') }}"
+  when:
+    - nft_show_rules | bool
+    - nft_table | length > 0
+    - not (nft_report_final | default(false))
+
+- name: Warn about an active table changed outside Ansible
+  ansible.builtin.debug:
+    msg: >-
+      WARNING: the active table {{ nft_table }} differs from the copy saved
+      when it was installed: it was changed outside Ansible. The role does
+      not modify an active table. To restore it, activate another table
+      (for example with nft_action=rollback) and run the role again: the
+      inactive {{ nft_table }} is then reloaded.
+  when:
+    - nft_desired_state == 'active'
+    - nft_desired_drift | bool
+    - not (nft_report_final | default(false))

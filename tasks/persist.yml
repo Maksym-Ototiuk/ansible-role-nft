@@ -1,0 +1,58 @@
+---
+# Save the active managed table to <nft_config_dir>/active.nft and load it
+# at boot with the nb-nft service. The file recreates the table in one
+# transaction, so loading it again at runtime is safe.
+
+- name: Save the active table
+  ansible.builtin.shell:
+    cmd: |
+      set -euo pipefail
+      out={{ (nft_config_dir ~ '/active.nft') | quote }}
+      mkdir -p {{ nft_config_dir | quote }}
+      count={{ nft_active_tables | length }}
+      table={{ (nft_active_tables | first | default('')) | quote }}
+      if [ "$count" -ne 1 ]; then
+        if [ -e "$out" ]; then rm -f "$out"; echo changed; else echo unchanged; fi
+        exit 0
+      fi
+      tmp=$(mktemp "$out.XXXXXX")
+      trap 'rm -f "$tmp"' EXIT
+      {
+        echo "table inet $table"
+        echo "delete table inet $table"
+        nft -s list table inet "$table"
+      } > "$tmp"
+      if cmp -s "$tmp" "$out"; then
+        echo unchanged
+      else
+        chmod 0600 "$tmp"
+        mv -f "$tmp" "$out"
+        echo changed
+      fi
+    executable: /bin/bash
+  register: nft_persist_out
+  changed_when: nft_persist_out.stdout == 'changed'
+
+- name: Check for systemd
+  ansible.builtin.stat:
+    path: /run/systemd/system
+  register: nft_systemd
+
+- name: Load the active table at boot
+  when: nft_systemd.stat.isdir | default(false)
+  block:
+    - name: Install the nb-nft service
+      ansible.builtin.template:
+        src: nb-nft.service.j2
+        dest: /etc/systemd/system/nb-nft.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: nft_unit
+
+    # Enabled, not started: the table is already loaded.
+    - name: Enable the nb-nft service
+      ansible.builtin.systemd_service:
+        name: nb-nft.service
+        enabled: true
+        daemon_reload: "{{ nft_unit is changed }}"

@@ -1,0 +1,83 @@
+---
+# What the role does (see README, "Actions"):
+#   hash     - compute the hash of the declared rules and report the state;
+#              changes nothing
+#   install  - load the rules into a new, inactive (dormant) table
+#              nb-nft-<hash>
+#   switch   - activate nb-nft-<hash> and deactivate the current table,
+#              with a connectivity check and automatic rollback
+#   apply    - install, then switch (default)
+#   rollback - activate the inactive table again (switch back)
+nft_action: apply
+
+# Firewall definition. Each layer is a dict with any of these keys:
+#   ip_groups       - {name: [address, network or range, ...]}
+#   service_groups  - {name: [tcp/80, udp/53, tcp/60000-61000, ...]}
+#   pair_groups     - {name: ["192.0.2.10 . 8080", {addr: ..., port: ...}]}
+#   rules           - {name: {chain, action, src, dst, service, ...}}
+#   nat             - {name: {type: masquerade|snat|dnat|redirect, ...}}
+# See README.md for every field.
+#
+# Layers are merged in this order, recursively (a later layer overrides
+# single fields of a rule or group with the same name):
+#   nft_common - every host        (group_vars/all.yml)
+#   nft_group  - an inventory group (group_vars/<group>.yml)
+#   nft_host   - a single host      (host_vars/<host>.yml)
+# nft - if non-empty, the complete definition; the layers are ignored.
+nft: {}
+nft_common: {}
+nft_group: {}
+nft_host: {}
+
+# Base chain policies.
+nft_input_policy: drop
+nft_forward_policy: drop
+nft_output_policy: accept
+
+# Add the base rules to the filter chains: accept established/related
+# traffic, drop invalid packets, accept loopback and IPv6 neighbour
+# discovery. Without them, existing connections are cut on a switch.
+nft_base_rules: true
+
+# Add a counter to every declared rule.
+nft_counters: true
+
+# Check connections that are already open against the new rules after a
+# switch: a connection the new rules no longer accept is cut on its next
+# packet (TCP gets a reset), connections the rules accept continue. Uses
+# the conntrack mark. See README, "Cutting connections the new rules no
+# longer allow".
+nft_revalidate_connections: false
+
+# Table names: <prefix><first nft_hash_length characters of the SHA-256>.
+# Every table in the inet family whose name starts with the prefix is
+# managed by the role.
+nft_table_prefix: nb-nft-
+nft_hash_length: 8
+
+# Switch: the watchdog on the host rolls back after nft_watchdog_timeout
+# seconds unless Ansible reconnects within nft_confirm_timeout seconds.
+# Keep nft_confirm_timeout a few seconds below nft_watchdog_timeout.
+nft_watchdog_timeout: 10
+nft_confirm_timeout: 7
+# How long to wait for the host after a rollback before giving up.
+nft_recover_timeout: 60
+# false: never confirm, so every switch is rolled back after the timeout
+# (to test the rollback, or to try rules for a few seconds).
+nft_switch_confirm: true
+
+# Table to activate with `switch` or `rollback`, instead of the one
+# computed from the rules (switch) or the only inactive one (rollback).
+nft_target_table: ""
+
+# Save the active table to <nft_config_dir>/active.nft and load it at
+# boot with the nb-nft systemd service.
+nft_persist: true
+
+# Print the full table definition in the report.
+nft_show_rules: false
+
+# Paths on the managed host.
+nft_config_dir: /etc/nb-nft
+nft_run_dir: /run/nb-nft
+nft_watchdog_path: /usr/local/sbin/nb-nft-watchdog

@@ -1,0 +1,27 @@
+---
+galaxy_info:
+  role_name: nft
+  author: Maksym Ototiuk
+  description: >-
+    Declarative nftables firewall. Rules, IP groups, service groups,
+    address-port pairs and NAT are rendered into a table named after the
+    hash of its content; tables are switched atomically, with a
+    connectivity check and automatic rollback.
+  license: MIT
+  min_ansible_version: "2.16"
+
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+        - resolute
+
+  galaxy_tags:
+    - nftables
+    - nft
+    - firewall
+    - nat
+    - security
+    - networking
+
+dependencies: []

@@ -1,0 +1,199 @@
+---
+# The switch itself; included from tasks/switch.yml.
+#
+# `meta: reset_connection` warns if this task or any task that includes it
+# has a `when` (conditions are inherited). The includes on the way here
+# therefore use a loop of zero or one item instead of `when`.
+
+- name: Switch under the watchdog to {{ nft_switch_target }}
+  vars:
+    nft_switch_dir: "{{ nft_run_dir }}/{{ nft_switch_token }}"
+  block:
+    - name: Name this switch
+      ansible.builtin.set_fact:
+        nft_switch_token: "{{ nft_switch_target }}-{{ now(utc=true, fmt='%Y%m%dT%H%M%S') }}"
+
+    - name: Install the watchdog
+      ansible.builtin.copy:
+        src: nb-nft-watchdog
+        dest: "{{ nft_watchdog_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the directory for this switch
+      ansible.builtin.file:
+        path: "{{ nft_switch_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Write the switch and rollback transactions
+      ansible.builtin.copy:
+        dest: "{{ nft_switch_dir }}/{{ item.name }}"
+        content: "{{ item.content }}"
+        owner: root
+        group: root
+        mode: "0600"
+      loop:
+        - name: switch.nft
+          content: |
+            {% for table in nft_switch_from %}
+            table inet {{ table }} { flags dormant; }
+            {% endfor %}
+            table inet {{ nft_switch_target }} { }
+        - name: rollback.nft
+          content: |
+            table inet {{ nft_switch_target }} { flags dormant; }
+            {% for table in nft_switch_from %}
+            table inet {{ table }} { }
+            {% endfor %}
+      loop_control:
+        label: "{{ item.name }}"
+
+    # systemd-run keeps the watchdog out of the SSH session, so it survives
+    # the end of the connection; setsid is the fallback without systemd.
+    - name: Switch tables under the watchdog
+      ansible.builtin.shell:
+        cmd: |
+          dir={{ nft_switch_dir | quote }}
+          if [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1; then
+            systemd-run --quiet --collect --unit {{ ('nb-nft-watchdog-' ~ nft_switch_token) | quote }} \
+              {{ nft_watchdog_path | quote }} "$dir" {{ nft_watchdog_timeout | int }}
+          else
+            setsid nohup {{ nft_watchdog_path | quote }} "$dir" {{ nft_watchdog_timeout | int }} \
+              </dev/null >/dev/null 2>&1 &
+          fi
+          i=0
+          while [ ! -s "$dir/status" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+          cat "$dir/status" 2>/dev/null || echo not-started
+          cat "$dir/switch.err" 2>/dev/null || true
+      register: nft_switch_start
+      changed_when: true
+      failed_when: false
+      # The switch can cut the connection this task runs on (for example a
+      # connection the new rules no longer accept). The watchdog runs on
+      # regardless; the reconnect below tells whether the host is reachable.
+      ignore_unreachable: true
+
+    - name: Check that the watchdog started
+      ansible.builtin.assert:
+        that: nft_switch_start is unreachable or nft_switch_start.stdout_lines[0] | default('') == 'switched'
+        fail_msg: "The watchdog did not switch: {{ nft_switch_start.stdout | default('') }}"
+        quiet: true
+
+    - name: Drop the connection to the host
+      ansible.builtin.meta: reset_connection
+
+    - name: Reconnect to the host through the new rules
+      ansible.builtin.wait_for_connection:
+        delay: 0
+        sleep: 1
+        timeout: "{{ nft_confirm_timeout | int }}"
+
+    - name: Confirm the switch
+      ansible.builtin.file:
+        path: "{{ nft_switch_dir }}/confirm"
+        state: touch
+        mode: "0600"
+      when: nft_switch_confirm | bool
+
+    - name: Wait for the watchdog to finish
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          i=0
+          while [ "$i" -lt {{ (nft_watchdog_timeout | int + 5) * 5 }} ]; do
+            s=$(cat {{ (nft_switch_dir ~ '/status') | quote }} 2>/dev/null)
+            case "$s" in switch-failed|confirmed|rolled-back|rollback-failed) break ;; esac
+            sleep 0.2
+            i=$((i + 1))
+          done
+          echo "$s"
+        executable: /bin/bash
+      register: nft_switch_result
+      changed_when: false
+
+    - name: Check the result of the switch
+      ansible.builtin.assert:
+        that: nft_switch_result.stdout == ('confirmed' if nft_switch_confirm | bool else 'rolled-back')
+        fail_msg: "The watchdog reported: {{ nft_switch_result.stdout | default('nothing') }}"
+        quiet: true
+
+    - name: Report the trial switch
+      ansible.builtin.debug:
+        msg: >-
+          nft_switch_confirm is false: the switch to {{ nft_switch_target }}
+          was rolled back after {{ nft_watchdog_timeout }} seconds, as
+          requested.
+      when: not (nft_switch_confirm | bool)
+
+    - name: Remove the directory of this switch
+      ansible.builtin.file:
+        path: "{{ nft_switch_dir }}"
+        state: absent
+
+  rescue:
+    - name: Wait for the host after the rollback
+      ansible.builtin.wait_for_connection:
+        delay: 0
+        sleep: 2
+        timeout: "{{ nft_recover_timeout | int }}"
+      register: nft_recover
+      ignore_errors: true
+
+    - name: Read the watchdog result
+      ansible.builtin.shell:
+        cmd: |
+          set -o pipefail
+          i=0
+          while [ "$i" -lt {{ (nft_watchdog_timeout | int + 5) * 5 }} ]; do
+            s=$(cat {{ (nft_switch_dir ~ '/status') | quote }} 2>/dev/null)
+            case "$s" in switch-failed|confirmed|rolled-back|rollback-failed) break ;; esac
+            sleep 0.2
+            i=$((i + 1))
+          done
+          echo "${s:-unknown}"
+          cat {{ (nft_switch_dir ~ '/switch.err') | quote }} {{ (nft_switch_dir ~ '/rollback.err') | quote }} 2>/dev/null || true
+        executable: /bin/bash
+      register: nft_watchdog_result
+      changed_when: false
+      failed_when: false
+      when: nft_recover is succeeded
+
+    - name: Report the failed switch
+      ansible.builtin.fail:
+        msg: "{{ nft_failure_msg | regex_replace(' +', ' ') | trim }}"
+      vars:
+        nft_failure_msg: >-
+            {% set status = nft_watchdog_result.stdout_lines[0] | default('unknown') if nft_recover is succeeded else 'unknown' %}
+            {% set log = nft_watchdog_result.stdout_lines[1:] | default([]) | join(' / ') %}
+            {% if nft_recover is failed %}
+            Switching to {{ nft_switch_target }} failed and the host is still
+            unreachable {{ nft_recover_timeout }} seconds later. The watchdog
+            should have rolled back after {{ nft_watchdog_timeout }} seconds;
+            check the host from its console.
+            {% elif status == 'rolled-back' %}
+            Switching to {{ nft_switch_target }} was ROLLED BACK: Ansible could
+            not open a new connection to the host through the new rules within
+            {{ nft_confirm_timeout }} seconds.
+            {% if nft_switch_from %}
+            The previous table ({{ nft_switch_from | join(', ') }}) is active
+            again and {{ nft_switch_target }} is inactive.
+            {% else %}
+            No table was active before, so {{ nft_switch_target }} was
+            deactivated: no managed table is active on this host.
+            {% endif %}
+            {% elif status == 'switch-failed' %}
+            Switching to {{ nft_switch_target }} failed: the switch transaction
+            was refused, nothing was changed. {{ log }}
+            {% elif status == 'rollback-failed' %}
+            Switching to {{ nft_switch_target }} failed and the ROLLBACK FAILED;
+            check the host. {{ log }}
+            {% else %}
+            Switching to {{ nft_switch_target }} failed
+            (task: {{ ansible_failed_task.name | default('unknown') }}:
+            {{ ansible_failed_result.msg | default('') | trim }}).
+            Watchdog result: {{ status }}. {{ log }}
+            {% endif %}

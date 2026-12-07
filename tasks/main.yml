@@ -1,0 +1,79 @@
+---
+# Manage the firewall with nftables tables named nb-nft-<hash>.
+#
+# Here: validate the parameters and merge the definition layers into
+# `nft_effective`. The rest is in tasks/manage.yml:
+#
+# 1. Render the definition into the body of a table. The table name comes
+#    from the SHA-256 of that text, so every distinct rule set has its own
+#    table.
+# 2. Read the managed tables on the host and plan (tasks/state.yml).
+# 3. Depending on `nft_action`:
+#      hash     - report only (tasks/report.yml)
+#      install  - load the table, inactive (tasks/install.yml)
+#      switch   - activate it with a connectivity check (tasks/switch.yml)
+#      apply    - install, then switch
+#      rollback - activate the inactive table again (tasks/switch.yml)
+
+- name: Validate role parameters
+  ansible.builtin.assert:
+    that:
+      - nft_action in ['hash', 'install', 'switch', 'apply', 'rollback']
+      - nft_hash_length | int >= 4
+      - nft_hash_length | int <= 64
+      - nft_confirm_timeout | int > 0
+      - nft_confirm_timeout | int < nft_watchdog_timeout | int
+      - nft_table_prefix is match('^[A-Za-z][A-Za-z0-9_-]*$')
+    fail_msg: >-
+      Invalid parameters: nft_action must be hash, install, switch, apply or
+      rollback (got {{ nft_action }}); nft_hash_length must be 4-64;
+      nft_confirm_timeout must be positive and below nft_watchdog_timeout;
+      nft_table_prefix may contain letters, digits, _ and -.
+    quiet: true
+
+# Skipped whenever the task runs in check mode, whether enabled with
+# --check or with `check_mode: true` on a play, block or include
+# (`ansible_check_mode` only reflects --check).
+- name: Detect check mode
+  ansible.builtin.command: /bin/true
+  register: nft_check_mode_probe
+  changed_when: false
+
+- name: Build the effective definition from layered variables
+  ansible.builtin.set_fact:
+    nft_effective: >-
+      {{
+        nft
+        if (nft | default({}) | length > 0)
+        else (
+          {}
+          | combine(nft_common | default({}), recursive=True)
+          | combine(nft_group | default({}), recursive=True)
+          | combine(nft_host | default({}), recursive=True)
+        )
+      }}
+
+- name: Skip nftables management (no definition)
+  ansible.builtin.debug:
+    msg: >-
+      nft, nft_common, nft_group and nft_host are all empty for this host;
+      nftables is left unchanged.
+  when:
+    - nft_effective | length == 0
+    - nft_action != 'rollback'
+    - not (nft_action == 'switch' and nft_target_table | length > 0)
+
+# A one-item loop instead of `when`: `meta: reset_connection` in
+# switch_run.yml warns about any condition on the tasks that include it.
+- name: Manage nftables
+  ansible.builtin.include_tasks: manage.yml
+  loop: >-
+    {{
+      ['manage'] if (
+        nft_effective | length > 0
+        or nft_action == 'rollback'
+        or (nft_action == 'switch' and nft_target_table | length > 0)
+      ) else []
+    }}
+  loop_control:
+    loop_var: nft_manage

@@ -1,0 +1,12 @@
+---
+- name: Prepare
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Install Python and nftables
+      ansible.builtin.raw: >-
+        command -v python3 >/dev/null && command -v nft >/dev/null ||
+        (apt-get update -q &&
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends
+        python3 nftables)
+      changed_when: false

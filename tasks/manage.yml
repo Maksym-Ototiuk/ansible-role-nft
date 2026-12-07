@@ -1,0 +1,90 @@
+---
+# Render the definition, read the host and run the requested action.
+# Included from tasks/main.yml.
+
+- name: Check that nft is installed
+  ansible.builtin.command: nft --version
+  register: nft_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Fail if nft is missing
+  ansible.builtin.assert:
+    that: nft_version.rc == 0
+    fail_msg: >-
+      The nft command is not available on this host. Install the
+      nftables package first.
+    quiet: true
+
+- name: Render the table from the definition
+  ansible.builtin.set_fact:
+    nft_body: >-
+      {{
+        nft_effective | nft_render(
+          input_policy=nft_input_policy,
+          forward_policy=nft_forward_policy,
+          output_policy=nft_output_policy,
+          base_rules=nft_base_rules,
+          counters=nft_counters,
+          revalidate=nft_revalidate_connections
+        ) if nft_effective | length > 0 else ''
+      }}
+
+# The table hash: SHA-256 of the rendered text, shortened. See README,
+# "Table hash".
+- name: Compute the table hash
+  ansible.builtin.set_fact:
+    nft_sha256: "{{ nft_body | hash('sha256') }}"
+    nft_hash: "{{ (nft_body | hash('sha256'))[: nft_hash_length | int] if nft_body | length > 0 else '' }}"
+
+# Connection revalidation marks connections with a value of the table: the
+# first 32 bits of its hash (never 0, the mark of unmarked connections).
+- name: Insert the connection mark of the table
+  ansible.builtin.set_fact:
+    nft_body: "{{ nft_body | replace('__NB_NFT_MARK__', '0x%08x' % ([nft_sha256[:8] | int(base=16), 1] | max)) }}"
+  when: nft_revalidate_connections | bool
+
+- name: Compute the table name and definition
+  ansible.builtin.set_fact:
+    nft_table: "{{ (nft_table_prefix ~ nft_hash) if nft_hash | length > 0 else '' }}"
+    nft_table_definition: "table inet {{ nft_table_prefix ~ nft_hash }} {\n\tflags dormant\n{{ nft_body }}}\n"
+
+- name: Read the state of the host
+  ansible.builtin.include_tasks: state.yml
+
+- name: Report the state
+  ansible.builtin.include_tasks: report.yml
+
+- name: Install the table
+  ansible.builtin.include_tasks: install.yml
+  when: nft_action in ['install', 'apply']
+
+# A one-item loop instead of `when`: `meta: reset_connection` in
+# switch_run.yml warns about any condition on the tasks that include it.
+- name: Switch tables
+  ansible.builtin.include_tasks: switch.yml
+  loop: "{{ [nft_action] if nft_action in ['switch', 'apply', 'rollback'] else [] }}"
+  loop_control:
+    loop_var: nft_switch_action
+
+- name: Read the state after the changes
+  ansible.builtin.include_tasks: state.yml
+  when:
+    - nft_action != 'hash'
+    - nft_check_mode_probe is not skipped
+
+- name: Save the active table for boot
+  ansible.builtin.include_tasks: persist.yml
+  when:
+    - nft_persist | bool
+    - nft_action in ['switch', 'apply', 'rollback']
+    - nft_check_mode_probe is not skipped
+
+- name: Report the final state
+  ansible.builtin.include_tasks: report.yml
+  vars:
+    nft_report_final: true
+  when:
+    - nft_action != 'hash'
+    - nft_check_mode_probe is not skipped

@@ -1,0 +1,30 @@
+---
+# Compare the managed tables on the host with the expected state.
+#
+# Parameters:
+#   test_name      - label for task output
+#   test_expected  - {table name: active|dormant}; table names may be
+#                    given as variables holding a name
+
+- name: "Read tables: {{ test_name }}"
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      nft list tables inet | while read -r _ _ name; do
+        case "$name" in nb-nft-*) ;; *) continue ;; esac
+        case "$(nft -t list table inet "$name")" in
+          *"flags dormant"*) echo "$name dormant" ;;
+          *) echo "$name active" ;;
+        esac
+      done
+    executable: /bin/bash
+  register: test_tables
+  changed_when: false
+
+- name: "Check tables: {{ test_name }}"
+  ansible.builtin.assert:
+    that: test_actual == test_expected
+    fail_msg: "{{ test_name }}: expected {{ test_expected }}, got {{ test_actual }}"
+    quiet: true
+  vars:
+    test_actual: "{{ dict(test_tables.stdout_lines | map('split') | list) }}"

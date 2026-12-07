@@ -1,0 +1,288 @@
+---
+# Functional tests. converge.yml has applied `test_full`; every test
+# below starts from the state left by the previous one. The containers
+# are reached with `docker exec`, so the reconnect check always passes;
+# rollbacks are tested with nft_switch_confirm: false.
+
+- name: Verify
+  hosts: all
+  gather_facts: false
+  vars_files:
+    - vars/rules.yml
+  tasks:
+    # The hash action reports and changes nothing.
+    - name: Compute the hash of the converged definition
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: hash
+        test_rules: "{{ test_full }}"
+        test_action: hash
+
+    - name: Remember the converged table
+      ansible.builtin.set_fact:
+        table_full: "{{ nft_table }}"
+
+    - name: Converged host has one active table
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: converged
+        test_expected: "{{ {table_full: 'active'} }}"
+
+    - name: Read the converged table
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, "{{ table_full }}"]
+      register: test_listing
+      changed_when: false
+
+    - name: Check the rendered rules
+      ansible.builtin.assert:
+        that: item in test_listing.stdout
+        fail_msg: "Missing in {{ table_full }}: {{ item }}"
+        quiet: true
+      loop: "{{ test_full_expected_lines }}"
+
+    - name: Check that the disabled rule is absent
+      ansible.builtin.assert:
+        that: "'th dport @svc_web' not in test_listing.stdout"
+        quiet: true
+
+    - name: Check the file loaded at boot
+      ansible.builtin.command: head -1 /etc/nb-nft/active.nft
+      register: test_active_file
+      changed_when: false
+
+    - name: Assert the file loaded at boot holds the active table
+      ansible.builtin.assert:
+        that: test_active_file.stdout == 'table inet ' ~ table_full
+        quiet: true
+
+    # New rules: a second table is installed and activated.
+    - name: Apply new rules
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: apply v2
+        test_rules: "{{ test_v2 }}"
+
+    - name: Remember the v2 table
+      ansible.builtin.set_fact:
+        table_v2: "{{ nft_table }}"
+
+    - name: Assert v2 is active and the previous table inactive
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: apply v2
+        test_expected: "{{ {table_full: 'dormant', table_v2: 'active'} }}"
+
+    # Rollback activates the inactive table, twice in a row.
+    - name: Roll back
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: rollback
+        test_rules: {}
+        test_action: rollback
+
+    - name: Assert the previous table is active again
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: rollback
+        test_expected: "{{ {table_full: 'active', table_v2: 'dormant'} }}"
+
+    - name: Roll back the rollback
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: second rollback
+        test_rules: {}
+        test_action: rollback
+
+    - name: Assert v2 is active again
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: second rollback
+        test_expected: "{{ {table_full: 'dormant', table_v2: 'active'} }}"
+
+    # A third table: the inactive one is deleted before it is installed.
+    - name: Apply a third rule set
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: apply v3
+        test_rules: "{{ test_v3 }}"
+
+    - name: Remember the v3 table
+      ansible.builtin.set_fact:
+        table_v3: "{{ nft_table }}"
+
+    - name: Assert the inactive table was deleted
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: apply v3
+        test_expected: "{{ {table_v2: 'dormant', table_v3: 'active'} }}"
+
+    # Install and switch as separate steps.
+    - name: Install the converged rules without switching
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: install
+        test_rules: "{{ test_full }}"
+        test_action: install
+
+    - name: Assert the new table is installed inactive
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: install
+        test_expected: "{{ {table_full: 'dormant', table_v3: 'active'} }}"
+
+    - name: Switch to the installed table
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: switch
+        test_rules: "{{ test_full }}"
+        test_action: switch
+
+    - name: Assert the installed table is active
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: switch
+        test_expected: "{{ {table_full: 'active', table_v3: 'dormant'} }}"
+
+    # Without confirmation the watchdog rolls the switch back.
+    - name: Switch without confirmation
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: unconfirmed switch
+        test_rules: "{{ test_v2 }}"
+        nft_switch_confirm: false
+        nft_watchdog_timeout: 3
+        nft_confirm_timeout: 2
+
+    - name: Assert the switch was rolled back
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: unconfirmed switch
+        test_expected: "{{ {table_full: 'active', table_v2: 'dormant'} }}"
+
+    # An inactive table changed by hand is reloaded on install.
+    - name: Change the inactive table outside Ansible
+      ansible.builtin.command:
+        argv: [nft, add, rule, inet, "{{ table_v2 }}", input, tcp, dport, "9999", accept]
+      changed_when: true
+
+    - name: Check mode reports the change and keeps the manual rule
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: check mode, changed table
+        test_rules: "{{ test_v2 }}"
+        test_check_mode: true
+
+    - name: Assert check mode detected the change
+      ansible.builtin.assert:
+        that:
+          - nft_desired_drift | bool
+          - nft_install_needed | bool
+        quiet: true
+
+    - name: Reinstall the changed table
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: reinstall
+        test_rules: "{{ test_v2 }}"
+        test_action: install
+
+    - name: Read the reinstalled table
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, "{{ table_v2 }}"]
+      register: test_reinstalled
+      changed_when: false
+
+    - name: Assert the manual rule is gone
+      ansible.builtin.assert:
+        that: test_reinstalled.stdout is not search('9999')
+        quiet: true
+
+    # Invalid definitions fail before anything is changed.
+    - name: Reject an unknown group
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: invalid definition
+        test_rules: "{{ test_invalid }}"
+        test_expect_failure: true
+        test_expect_error: neither an address nor an ip group
+
+    - name: Rollback needs exactly one inactive table
+      ansible.builtin.command:
+        argv: [nft, add, table, inet, nb-nft-extra, "{ flags dormant; }"]
+      changed_when: true
+
+    - name: Refuse an ambiguous rollback
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: ambiguous rollback
+        test_rules: {}
+        test_action: rollback
+        test_expect_failure: true
+        test_expect_error: Set nft_target_table
+
+    - name: Remove the extra table
+      ansible.builtin.command: nft delete table inet nb-nft-extra
+      changed_when: true
+
+    - name: Assert the refused runs changed nothing
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: refused runs
+        test_expected: "{{ {table_full: 'active', table_v2: 'dormant'} }}"
+
+    # Connection revalidation: accept rules mark connections with the mark
+    # of the table, unaccepted established TCP connections are reset.
+    - name: Apply with connection revalidation
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: revalidation
+        test_rules: "{{ test_full }}"
+        nft_revalidate_connections: true
+
+    - name: Remember the revalidating table
+      ansible.builtin.set_fact:
+        table_reval: "{{ nft_table }}"
+
+    - name: Read the revalidating table
+      ansible.builtin.command:
+        argv: [nft, list, table, inet, "{{ nft_table }}"]
+      register: test_revalidating
+      changed_when: false
+
+    - name: Check the revalidation rules
+      ansible.builtin.assert:
+        that:
+          - nft_table != table_full
+          - "'ct state established,related ct mark ' ~ test_mark ~ ' accept' in test_revalidating.stdout"
+          - "'ct mark set ' ~ test_mark ~ ' accept' in test_revalidating.stdout"
+          - "'reject with tcp reset' in test_revalidating.stdout"
+          - "'__NB_NFT_MARK__' not in test_revalidating.stdout"
+        quiet: true
+      vars:
+        test_mark: "{{ '0x%08x' % (nft_sha256[:8] | int(base=16)) }}"
+
+    - name: Go back to the converged rules
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: revalidation off
+        test_rules: "{{ test_full }}"
+
+    - name: Assert the converged table is active without revalidation
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: revalidation off
+        test_expected: "{{ {table_full: 'active', table_reval: 'dormant'} }}"
+
+    # An empty definition leaves nftables untouched.
+    - name: Run with no definition
+      ansible.builtin.include_tasks: tasks/run_role.yml
+      vars:
+        test_name: no definition
+        test_rules: {}
+
+    - name: Assert nothing changed without a definition
+      ansible.builtin.include_tasks: tasks/assert_state.yml
+      vars:
+        test_name: no definition
+        test_expected: "{{ {table_full: 'active', table_reval: 'dormant'} }}"

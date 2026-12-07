@@ -1,0 +1,14 @@
+---
+- name: Converge
+  hosts: all
+  gather_facts: false
+  vars_files:
+    - vars/rules.yml
+  tasks:
+    - name: Apply the role
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        nft_common: "{{ test_full.nft_common }}"
+        nft_group: "{{ test_full.nft_group }}"
+        nft_host: "{{ test_full.nft_host }}"

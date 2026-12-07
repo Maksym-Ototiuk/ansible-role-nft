@@ -1,0 +1,76 @@
+---
+# Read the managed tables on the host and plan the next steps.
+#
+# Sets:
+#   nft_tables          - {table name: active|dormant} for managed tables
+#   nft_active_tables   - names of active managed tables
+#   nft_dormant_tables  - names of inactive (dormant) managed tables
+#   nft_desired_state   - absent, dormant or active (state of nft_table)
+#   nft_desired_drift   - nft_table differs from the copy saved at install
+#   nft_install_needed  - install.yml has to (re)load nft_table
+#   nft_cleanup_tables  - inactive tables install.yml deletes first
+
+- name: Read the managed tables
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      nft list tables inet | while read -r _ _ name; do
+        case "$name" in
+          {{ nft_table_prefix | quote }}*) ;;
+          *) continue ;;
+        esac
+        case "$(nft -t list table inet "$name")" in
+          *"flags dormant"*) echo "$name dormant" ;;
+          *) echo "$name active" ;;
+        esac
+      done
+    executable: /bin/bash
+  register: nft_tables_out
+  changed_when: false
+  check_mode: false
+
+- name: Parse the managed tables
+  ansible.builtin.set_fact:
+    nft_tables: "{{ dict(nft_tables_out.stdout_lines | map('split') | list) }}"
+
+- name: Group the managed tables by state
+  ansible.builtin.set_fact:
+    nft_active_tables: "{{ nft_tables | dict2items | selectattr('value', 'equalto', 'active') | map(attribute='key') | list }}"
+    nft_dormant_tables: "{{ nft_tables | dict2items | selectattr('value', 'equalto', 'dormant') | map(attribute='key') | list }}"
+    nft_desired_state: "{{ nft_tables[nft_table] | default('absent') if nft_table | length > 0 else 'absent' }}"
+
+# The copy is saved by install.yml right after loading the table, without
+# counters and without the dormant flag.
+- name: Compare the desired table with the copy saved at install
+  ansible.builtin.shell:
+    cmd: |
+      set -o pipefail
+      if nft -s list table inet {{ nft_table | quote }} \
+          | grep -vE '^[[:space:]]*flags dormant$' \
+          | diff -q - {{ (nft_config_dir ~ '/tables/' ~ nft_table ~ '.list') | quote }} >/dev/null 2>&1
+      then echo same
+      else echo drift
+      fi
+    executable: /bin/bash
+  register: nft_drift_out
+  changed_when: false
+  check_mode: false
+  when: nft_desired_state != 'absent'
+
+- name: Plan the installation
+  ansible.builtin.set_fact:
+    nft_desired_drift: "{{ nft_desired_state != 'absent' and nft_drift_out.stdout | default('') == 'drift' }}"
+    nft_install_needed: >-
+      {{
+        nft_table | length > 0
+        and (nft_desired_state == 'absent'
+             or (nft_desired_state == 'dormant' and nft_drift_out.stdout | default('') == 'drift'))
+      }}
+    # Keep at most one other table besides the new one: if two or more
+    # exist, the inactive ones are deleted.
+    nft_cleanup_tables: >-
+      {{
+        (nft_dormant_tables | reject('equalto', nft_table) | list)
+        if (nft_tables | dict2items | map(attribute='key') | reject('equalto', nft_table) | list | length >= 2)
+        else []
+      }}

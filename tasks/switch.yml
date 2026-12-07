@@ -1,0 +1,82 @@
+---
+# Activate one managed table and deactivate the others, with an automatic
+# rollback if Ansible cannot reconnect to the host.
+#
+# The switch is one nft transaction that clears the dormant flag of the
+# target table and sets it on the active ones; established connections
+# keep working because conntrack state does not depend on the table.
+#
+#   1. The watchdog (files/nb-nft-watchdog) is started detached on the
+#      host. It applies switch.nft and waits nft_watchdog_timeout seconds
+#      for a confirmation file; without it, it applies rollback.nft.
+#   2. Ansible drops its connection and opens a new one, which has to pass
+#      the new rules (an existing connection would pass as established).
+#   3. On success Ansible creates the confirmation file.
+#
+# rollback.nft reactivates the tables that were active before; if none
+# was, it deactivates the target table again.
+
+- name: Re-read the state after the installation
+  ansible.builtin.include_tasks: state.yml
+  when:
+    - nft_action == 'apply'
+    - nft_check_mode_probe is not skipped
+
+- name: Choose the table to activate
+  ansible.builtin.set_fact:
+    nft_switch_target: >-
+      {{
+        nft_target_table if nft_target_table | length > 0
+        else (nft_table if nft_action != 'rollback'
+              else (nft_dormant_tables | first | default('') if nft_dormant_tables | length == 1 else ''))
+      }}
+
+- name: Check that there is a table to roll back to
+  ansible.builtin.assert:
+    that: nft_switch_target | length > 0
+    fail_msg: >-
+      Cannot choose the table to roll back to: inactive managed tables are
+      {{ nft_dormant_tables | join(', ') or 'none' }}. Set nft_target_table
+      to the table to activate.
+    quiet: true
+  when: nft_action == 'rollback'
+
+- name: Check that the table to activate is installed
+  ansible.builtin.assert:
+    that: nft_switch_target in nft_tables
+    fail_msg: >-
+      {{ nft_switch_target }} is not installed on this host (managed tables:
+      {{ nft_tables.keys() | join(', ') or 'none' }}). Install it first
+      (nft_action=install) or set nft_target_table.
+    quiet: true
+  # In check mode, apply has not really installed the table.
+  when: not (nft_check_mode_probe is skipped and nft_action == 'apply')
+
+- name: Plan the switch
+  ansible.builtin.set_fact:
+    nft_switch_from: "{{ nft_active_tables | reject('equalto', nft_switch_target) | list }}"
+    nft_switch_needed: >-
+      {{ nft_tables[nft_switch_target] | default('absent') != 'active'
+         or (nft_active_tables | reject('equalto', nft_switch_target) | list | length > 0) }}
+
+- name: Report that the table is already active
+  ansible.builtin.debug:
+    msg: "{{ nft_switch_target }} is already the only active table."
+  when: not (nft_switch_needed | bool)
+
+- name: Report the switch (check mode)
+  ansible.builtin.debug:
+    msg: >-
+      Would switch from {{ nft_switch_from | join(', ') or 'no active table' }}
+      to {{ nft_switch_target }}.
+  changed_when: true
+  when:
+    - nft_switch_needed | bool
+    - nft_check_mode_probe is skipped
+
+# A one-item loop instead of `when`: see switch_run.yml.
+- name: Switch to {{ nft_switch_target }}
+  ansible.builtin.include_tasks: switch_run.yml
+  loop: "{{ [nft_switch_target] if (nft_switch_needed | bool and nft_check_mode_probe is not skipped) else [] }}"
+  loop_control:
+    loop_var: nft_switch_run

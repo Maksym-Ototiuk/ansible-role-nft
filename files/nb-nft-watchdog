@@ -1,0 +1,49 @@
+#!/bin/sh
+# nb-nft-watchdog DIR TIMEOUT
+#
+# Installed by the Ansible role nft. Switches nftables tables with an
+# automatic rollback:
+#
+#   1. applies DIR/switch.nft (one atomic nft transaction);
+#   2. waits up to TIMEOUT seconds for the file DIR/confirm, which Ansible
+#      creates once it has reconnected to the host over a new connection;
+#   3. without confirmation, applies DIR/rollback.nft.
+#
+# Progress is written to DIR/status, one word:
+#   switched, switch-failed, confirmed, rolled-back, rollback-failed
+#
+# The watchdog runs detached from the Ansible connection, so the rollback
+# happens even if the new rules cut that connection.
+
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+dir=$1
+timeout=$2
+
+status() {
+	printf '%s\n' "$1" > "$dir/status.tmp" && mv -f "$dir/status.tmp" "$dir/status"
+}
+
+if ! nft -f "$dir/switch.nft" 2> "$dir/switch.err"; then
+	status switch-failed
+	exit 1
+fi
+status switched
+
+ticks=$((timeout * 5))
+while [ "$ticks" -gt 0 ]; do
+	if [ -e "$dir/confirm" ]; then
+		status confirmed
+		exit 0
+	fi
+	sleep 0.2
+	ticks=$((ticks - 1))
+done
+
+if nft -f "$dir/rollback.nft" 2> "$dir/rollback.err"; then
+	status rolled-back
+else
+	status rollback-failed
+fi
